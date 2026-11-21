@@ -382,7 +382,7 @@ public class MainActivity extends Activity {
         phase = CAPTURING;
         lastSignal = SystemClock.uptimeMillis();
         setStatus(prefix() + "Scrolling through the page…");
-        web.evaluateJavascript(script + "\n;window.__cc.start({token:" + session + ",stepDelay:300});", null);
+        web.evaluateJavascript(script + "\n;window.__cc.start({token:" + session + ",stepDelay:200});", null);
         ui.postDelayed(watchdog, 5_000);
     }
 
