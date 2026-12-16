@@ -452,7 +452,9 @@
 
   // ------------------------------------------------------------------ output
 
-  var PART_CHARS = 2000000; // about 2 MB of text per file
+  // The text is one file, handed to the app in pieces of about this size so a
+  // very long chat never has to sit in memory as one huge string.
+  var CHUNK_CHARS = 2000000;
 
   function pad2(n) {
     return (n < 10 ? '0' : '') + n;
@@ -467,48 +469,47 @@
   }
 
   /*
-   * Writes messages out as one or more text files ("parts"), never splitting a
-   * message. blockAt(i) returns { text, num, date } for entry i (num 0 = a gap
-   * marker). sink(index, total, title, text) receives each part.
+   * Writes messages out as ONE text file, never splitting a message between
+   * pieces. blockAt(i) returns { text, num, date } for entry i (num 0 = a gap
+   * marker). sink(index, total, title, text) receives each piece; the pieces
+   * joined in order are the file.
    */
-  function emitMessages(n, blockAt, meta, count, gaps, sink, partChars) {
+  function emitMessages(n, blockAt, meta, count, gaps, sink, chunkChars) {
     var lens = new Array(n);
+    var firstDate = '';
+    var lastDate = '';
     var i;
-    for (i = 0; i < n; i++) lens[i] = blockAt(i).text.length + 1;
+    for (i = 0; i < n; i++) {
+      var blk = blockAt(i);
+      lens[i] = blk.text.length + 1;
+      if (blk.num && blk.date) {
+        if (!firstDate) firstDate = blk.date;
+        lastDate = blk.date;
+      }
+    }
+    var head = [meta.title, 'Source: ' + meta.url, 'Copied: ' + meta.when,
+      'Messages: ' + count + (firstDate ? ' (' + firstDate.slice(0, 10) + ' to ' + lastDate.slice(0, 10) + ')' : '')];
+    if (gaps) head.push('Note: ' + gaps + ' place(s) below are marked [...] where the page may have skipped text.');
+    var headText = head.join('\n') + '\n\n';
+
     var ranges = [];
     var from = 0;
-    var size = 0;
+    var size = headText.length;
     for (i = 0; i < n; i++) {
-      if (size > 0 && size + lens[i] > partChars) {
+      if (size > 0 && i > from && size + lens[i] > chunkChars) {
         ranges.push([from, i]);
         from = i;
         size = 0;
       }
       size += lens[i];
     }
-    if (n > 0 || !ranges.length) ranges.push([from, n]);
+    ranges.push([from, n]);
     for (var p = 0; p < ranges.length; p++) {
-      var a = ranges[p][0];
-      var b = ranges[p][1];
-      var head = [meta.title, 'Source: ' + meta.url, 'Copied: ' + meta.when];
-      if (ranges.length > 1) {
-        var firstNum = 0, lastNum = 0, firstDate = '', lastDate = '';
-        for (i = a; i < b; i++) {
-          var blk = blockAt(i);
-          if (!blk.num) continue;
-          if (!firstNum) { firstNum = blk.num; firstDate = blk.date; }
-          lastNum = blk.num;
-          lastDate = blk.date;
-        }
-        head.push('Part ' + (p + 1) + ' of ' + ranges.length + ': messages ' + firstNum + '–' + lastNum + ' of ' + count +
-          (firstDate ? ' (' + firstDate.slice(0, 10) + ' to ' + lastDate.slice(0, 10) + ')' : ''));
-      } else {
-        head.push('Messages: ' + count);
-      }
-      if (gaps && p === 0) head.push('Note: ' + gaps + ' place(s) below are marked [...] where the page may have skipped text.');
       var body = [];
-      for (i = a; i < b; i++) body.push(blockAt(i).text);
-      sink(p, ranges.length, meta.title, head.join('\n') + '\n\n' + body.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n');
+      for (i = ranges[p][0]; i < ranges[p][1]; i++) body.push(blockAt(i).text);
+      var piece = ((p === 0 ? headText : '') + body.join('\n')).replace(/\n{3,}/g, '\n\n');
+      piece = p === ranges.length - 1 ? piece.replace(/\s+$/, '') + '\n' : piece + '\n';
+      sink(p, ranges.length, meta.title, piece);
     }
     return ranges.length;
   }
@@ -522,7 +523,7 @@
     };
   }
 
-  function emitPage(mode, items, gaps, meta, sink, partChars) {
+  function emitPage(mode, items, gaps, meta, sink, chunkChars) {
     if (mode === 'turns') {
       var blocks = [];
       var num = 0;
@@ -530,15 +531,18 @@
         if (items[i] === GAP) blocks.push({ num: 0, date: '', text: '[...]\n' });
         else blocks.push(messageBlock(++num, items[i].role, items[i].text, ''));
       }
-      var parts = emitMessages(blocks.length, function (k) { return blocks[k]; }, meta, num, gaps, sink, partChars);
-      return { count: num, parts: parts };
+      var pieces = emitMessages(blocks.length, function (k) { return blocks[k]; }, meta, num, gaps, sink, chunkChars);
+      return { count: num, pieces: pieces };
     }
-    // Plain pages: the visible text, split between lines if it is very long.
+    // Plain pages: the visible text as one file, handed over in pieces between lines.
     var lines = items.map(function (l) { return l === GAP ? '\n[...]\n' : l; });
+    var head = [meta.title, 'Source: ' + meta.url, 'Copied: ' + meta.when];
+    if (gaps) head.push('Note: ' + gaps + ' place(s) below are marked [...] where the page may have skipped text.');
     var chunks = [];
-    var from = 0, size = 0;
+    var from = 0;
+    var size = 0;
     for (var j = 0; j < lines.length; j++) {
-      if (size > 0 && size + lines[j].length + 1 > partChars) {
+      if (size > 0 && j > from && size + lines[j].length + 1 > chunkChars) {
         chunks.push(lines.slice(from, j));
         from = j;
         size = 0;
@@ -547,15 +551,14 @@
     }
     chunks.push(lines.slice(from));
     for (var c = 0; c < chunks.length; c++) {
-      var head = [meta.title, 'Source: ' + meta.url, 'Copied: ' + meta.when];
-      if (chunks.length > 1) head.push('Part ' + (c + 1) + ' of ' + chunks.length);
-      if (gaps && c === 0) head.push('Note: ' + gaps + ' place(s) below are marked [...] where the page may have skipped text.');
-      sink(c, chunks.length, meta.title, (head.join('\n') + '\n\n' + chunks[c].join('\n')).replace(/\n{3,}/g, '\n\n').trim() + '\n');
+      var piece = ((c === 0 ? head.join('\n') + '\n\n' : '') + chunks[c].join('\n')).replace(/\n{3,}/g, '\n\n');
+      piece = c === chunks.length - 1 ? piece.replace(/\s+$/, '') + '\n' : piece + '\n';
+      sink(c, chunks.length, meta.title, piece);
     }
-    return { count: lines.filter(function (l) { return l.trim(); }).length, parts: chunks.length };
+    return { count: lines.filter(function (l) { return l.trim(); }).length, pieces: chunks.length };
   }
 
-  // Collects parts in memory when no sink is given (used by tests).
+  // Collects the pieces in memory when no sink is given (used by tests).
   function collector() {
     var parts = [];
     var sink = function (index, total, title, text) { parts[index] = text; };
@@ -588,11 +591,11 @@
       mode: mode,
       source: source,
       count: out.count,
-      parts: out.parts,
+      pieces: out.pieces,
       gaps: gaps,
       virtualised: virtualised
     };
-    if (sink.parts) r.text = sink.parts.join('\n');
+    if (sink.parts) r.text = sink.parts.join('');
     return r;
   }
 
@@ -659,14 +662,13 @@
       cache.b = messageBlock(i + 1, m.sender === 'assistant' ? 'A' : 'U', dataMessageText(m), stamp(m.created_at));
       return cache.b;
     };
-    var partChars = opts.partChars || PART_CHARS;
     var written = 0;
-    var parts = emitMessages(msgs.length, blockAt, meta, msgs.length, 0, function (index, total, title, text) {
+    var pieces = emitMessages(msgs.length, blockAt, meta, msgs.length, 0, function (index, total, title, text) {
       sink(index, total, title, text);
       written++;
-      report(token, { pct: Math.round((written / total) * 100), items: msgs.length, mode: 'data', phase: 'writing', part: written, parts: total });
-    }, partChars);
-    return finishResult(token, meta, 'turns', 'data', { count: msgs.length, parts: parts }, 0, false, sink);
+      report(token, { pct: Math.round((written / total) * 100), items: msgs.length, mode: 'data', phase: 'writing' });
+    }, opts.chunkChars || CHUNK_CHARS);
+    return finishResult(token, meta, 'turns', 'data', { count: msgs.length, pieces: pieces }, 0, false, sink);
   };
 
   // ------------------------------------------------------------------ route 2: scroll the page
@@ -803,7 +805,7 @@
     }
 
     var meta = metaNow('');
-    var out = emitPage(mode, items, state.gaps, meta, sink, opts.partChars || PART_CHARS);
+    var out = emitPage(mode, items, state.gaps, meta, sink, opts.chunkChars || CHUNK_CHARS);
     return finishResult(token, meta, mode, 'page', out, state.gaps, virtualised, sink);
   };
 
@@ -812,8 +814,8 @@
     opts = opts || {};
     var token = opts.token || 0;
     var b = bridge();
-    var sink = b && typeof b.part === 'function' ? function (index, total, title, text) {
-      if (!b.part(token, index, total, title, text)) throw new Error('Saving file ' + (index + 1) + ' of ' + total + ' failed.');
+    var sink = b && typeof b.chunk === 'function' ? function (index, total, title, text) {
+      if (!b.chunk(token, index, total, title, text)) throw new Error('Saving the file failed.');
     } : null;
     var route = opts.route === 'data' ? api.runData : api.run;
     route(opts, sink).then(function (r) {

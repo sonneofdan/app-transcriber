@@ -1,6 +1,6 @@
 # Transcriber
 
-A small Android app. You paste a public Claude link and it saves the whole page as text files.
+A small Android app. You paste a public Claude link and it saves the whole page as one text file.
 
 ## Install
 
@@ -19,7 +19,7 @@ A small Android app. You paste a public Claude link and it saves the whole page 
    If a "verify you are human" box appears, tap it, and it carries on.
 4. When it finishes, the text is in **Downloads/Transcriber**. Use **Open file** or **Share file(s)** to get at it.
 
-To do several pages in one go, paste one link per line.
+To do several pages in one go, paste one link per line. You get one file per link.
 
 ## How it copies
 
@@ -33,7 +33,7 @@ To do several pages in one go, paste one link per line.
 Geopolitical strategic simulation
 Source: https://claude.ai/share/...
 Copied: 21/11/2026, 17:40:00
-Messages: 120
+Messages: 7421 (2026-10-03 to 2026-11-23)
 
 ======== 1. USER · 2026-10-03 17:54 ========
 
@@ -50,7 +50,7 @@ Messages: 120
 - Messages are kept as written (markdown), so headings and **bold** survive.
 - Tool use shows as one line, e.g. `[Ran a command: ...]` or `[Searched the web: ...]`.
 - Files and images attached to the chat are not part of a shared link. Where they were attached, you see a note such as `[2 attached files, not included in shared links]`.
-- **Long chats are split** into files of about 2 MB each, never in the middle of a message, saved together in their own folder: `Downloads/Transcriber/<chat name>_<date>/<chat name> part 01 of 23.txt`. Each part says which messages and dates it covers.
+- **One file per chat**, however long: `Downloads/Transcriber/<chat name>_<date and time>.txt`. A very long chat makes a big file (a 7,400-message chat is about 45 MB), which some phone text viewers open slowly. Behind the scenes the page hands the text to the app in ~2 MB pieces, all added to that one file, so phone memory stays low.
 
 ## Build it yourself
 

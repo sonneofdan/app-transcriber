@@ -74,8 +74,8 @@ import java.util.regex.Pattern;
  * is not possible, or for any other page, extract.js scrolls the page from top
  * to bottom once its content is really showing and collects the text instead.
  *
- * Text is saved to Downloads/Transcriber, split into ~2 MB parts (in their own
- * folder) when a chat is very long.
+ * Each page is saved as one text file in Downloads/Transcriber. A very long
+ * chat is handed over from the page in ~2 MB pieces, all written into that file.
  */
 public class MainActivity extends Activity {
 
@@ -151,11 +151,13 @@ public class MainActivity extends Activity {
     private boolean dataFailed;
     private boolean dataRoute;
 
-    // Read by the bridge thread while parts are written.
+    // Read by the bridge thread while the file is written.
     private volatile int captureToken;
     private volatile String captureStamp;
     private final List<Uri> partFiles = Collections.synchronizedList(new ArrayList<>());
-    private volatile String partFolder;
+    // The file being written, piece by piece (guarded by this).
+    private OutputStream chunkOut;
+    private Uri chunkUri;
 
     private boolean stopped;
     private long stoppedAt;
@@ -245,6 +247,8 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         session++;
         phase = IDLE;
+        captureToken = 0;
+        closeChunkFile(false);
         ui.removeCallbacksAndMessages(null);
         if (web != null) {
             web.stopLoading();
@@ -675,7 +679,7 @@ public class MainActivity extends Activity {
         dataRoute = fromData;
         token = 1 + random.nextInt(1_000_000_000);
         captureStamp = new SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(new Date());
-        partFolder = null;
+        closeChunkFile(false);
         partFiles.clear();
         captureToken = token;
         lastSignal = SystemClock.uptimeMillis();
@@ -710,7 +714,7 @@ public class MainActivity extends Activity {
         progressBar.setProgress(pct);
         if ("data".equals(o.optString("mode"))) {
             if ("writing".equals(o.optString("phase"))) {
-                setStatus(prefix() + "Saving " + items + " messages: file " + o.optInt("part") + " of " + o.optInt("parts") + "…");
+                setStatus(prefix() + "Saving " + items + " messages… " + pct + "%");
             } else {
                 setStatus(prefix() + "Reading the chat…");
             }
@@ -725,6 +729,7 @@ public class MainActivity extends Activity {
         if (!fromThisCapture(o)) return;
         ui.removeCallbacks(watchdog);
         captureToken = 0;
+        closeChunkFile(true); // normally already finished by the last piece
 
         boolean turns = "turns".equals(o.optString("mode"));
         int count = o.optInt("count");
@@ -742,9 +747,7 @@ public class MainActivity extends Activity {
         progressBar.setProgress(100);
         saved.addAll(files);
         int gaps = o.optInt("gaps");
-        String where = files.size() > 1 && partFolder != null
-                ? files.size() + " files in Downloads/" + FOLDER + "/" + partFolder
-                : files.isEmpty() ? "nothing" : displayName(files.get(0));
+        String where = files.isEmpty() ? "nothing" : displayName(files.get(0));
         results.add("✓ " + o.optString("title", "Page") + ": saved " + where
                 + (turns ? " (" + count + " messages" + ("data".equals(o.optString("source")) ? "" : ", copied by scrolling") + ")" : "")
                 + (gaps > 0 ? ", " + gaps + " possible gap(s) marked [...]" : ""));
@@ -756,6 +759,7 @@ public class MainActivity extends Activity {
         JSONObject o = parse(json);
         if (!fromThisCapture(o)) return;
         captureToken = 0;
+        closeChunkFile(false);
         List<Uri> files;
         synchronized (partFiles) {
             files = new ArrayList<>(partFiles);
@@ -781,6 +785,7 @@ public class MainActivity extends Activity {
     private void pageFailed(String why) {
         if (phase == IDLE) return;
         captureToken = 0;
+        closeChunkFile(false);
         results.add("✗ " + currentUrl + "\n   " + why);
         nextPage();
     }
@@ -789,6 +794,7 @@ public class MainActivity extends Activity {
         if (phase == IDLE) return;
         session++;
         captureToken = 0;
+        closeChunkFile(false);
         queue.clear();
         web.evaluateJavascript("window.__cc && (window.__cc.cancel = true);", null);
         web.stopLoading();
@@ -830,52 +836,69 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------- files
 
     /**
-     * Writes one part. Called on the bridge thread, in order, so only one part is
-     * in memory at a time. A single part becomes Transcriber/<title>_<time>.txt;
-     * several go in their own folder as "<title> part 01 of 23.txt".
+     * Writes one piece of the text. Called on the bridge thread, in order, so only
+     * one piece is in memory at a time. The first piece creates
+     * Transcriber/<title>_<time>.txt, each piece is added to it, and the last one
+     * finishes it.
      */
-    private boolean writePart(int forToken, int index, int total, String title, String text) {
-        if (forToken == 0 || forToken != captureToken) return false;
-        String base = safeFileName(title);
-        String folder = FOLDER;
-        String name;
-        if (total > 1) {
-            String sub = base + "_" + captureStamp;
-            partFolder = sub;
-            folder = FOLDER + "/" + sub;
-            String width = total >= 100 ? "%03d" : "%02d";
-            name = base + " part " + String.format(Locale.US, width, index + 1) + " of " + total + ".txt";
-        } else {
-            name = base + "_" + captureStamp + ".txt";
+    private synchronized boolean writeChunk(int forToken, int index, int total, String title, String text) {
+        if (forToken == 0 || forToken != captureToken) {
+            closeChunkFile(false);
+            return false;
         }
         try {
-            partFiles.add(saveText(folder, name, text));
+            if (index == 0) {
+                closeChunkFile(false);
+                chunkUri = createFile(FOLDER, safeFileName(title) + "_" + captureStamp + ".txt");
+                partFiles.add(chunkUri);
+                chunkOut = getContentResolver().openOutputStream(chunkUri);
+                if (chunkOut == null) throw new IOException("Could not open the file for writing");
+            } else if (chunkOut == null) {
+                return false;
+            }
+            chunkOut.write(text.getBytes(StandardCharsets.UTF_8));
+            if (index == total - 1) closeChunkFile(true);
             return true;
         } catch (IOException | RuntimeException e) {
+            closeChunkFile(false);
             return false;
         }
     }
 
-    private Uri saveText(String folder, String name, String text) throws IOException {
-        ContentResolver resolver = getContentResolver();
+    /** Finishes the file being written (keep) or deletes it (a failed or stopped copy). */
+    private synchronized void closeChunkFile(boolean keep) {
+        if (chunkOut != null) {
+            try {
+                chunkOut.close();
+            } catch (IOException e) {
+                keep = false;
+            }
+            chunkOut = null;
+        }
+        if (chunkUri == null) return;
+        try {
+            if (keep) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(chunkUri, done, null, null);
+            } else {
+                getContentResolver().delete(chunkUri, null, null);
+            }
+        } catch (RuntimeException ignored) {
+            // nothing more to do
+        }
+        chunkUri = null;
+    }
+
+    /** Creates an empty, still-hidden file in Downloads/<folder>. */
+    private Uri createFile(String folder, String name) throws IOException {
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
         values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + folder);
         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-
-        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
         if (uri == null) throw new IOException("Android refused to create the file");
-        try (OutputStream out = resolver.openOutputStream(uri)) {
-            if (out == null) throw new IOException("Could not open the file for writing");
-            out.write(text.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException | RuntimeException e) {
-            resolver.delete(uri, null, null);
-            throw e;
-        }
-        values.clear();
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        resolver.update(uri, values, null, null);
         return uri;
     }
 
@@ -973,10 +996,10 @@ public class MainActivity extends Activity {
 
     /** Called by extract.js from a background thread; hops to the main thread. */
     public final class Bridge {
-        /** Saves one part of the text; runs on the bridge thread and returns once written. */
+        /** Adds one piece of the text to the file; runs on the bridge thread and returns once written. */
         @JavascriptInterface
-        public boolean part(int forToken, int index, int total, String title, String text) {
-            boolean ok = writePart(forToken, index, total, title, text);
+        public boolean chunk(int forToken, int index, int total, String title, String text) {
+            boolean ok = writeChunk(forToken, index, total, title, text);
             if (ok) {
                 ui.post(() -> lastSignal = SystemClock.uptimeMillis());
             }
